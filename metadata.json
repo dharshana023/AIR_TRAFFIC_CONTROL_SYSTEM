@@ -1,0 +1,5 @@
+{
+  "name": "CrimsonControl: ATC Analytics",
+  "description": "A high-fidelity air traffic control exploratory data analysis dashboard featuring real-time flight telemetry simulation, D3.js visualizations, and Gemini-powered airspace intelligence.",
+  "requestFramePermissions": []
+}
