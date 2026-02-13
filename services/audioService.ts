@@ -1,9 +1,16 @@
 
 import { GoogleGenAI, Modality } from "@google/genai";
 
+export enum AudioEngine {
+  AI_ENHANCED = 'AI_ENHANCED', // Gemini TTS
+  SYSTEM_FAILSAFE = 'SYSTEM_FAILSAFE' // Web Speech API
+}
+
 class AudioService {
   private ctx: AudioContext | null = null;
-  private isSpeaking: boolean = false;
+  private _isSpeaking: boolean = false;
+  private _isThrottled: boolean = false;
+  private _engine: AudioEngine = AudioEngine.AI_ENHANCED;
 
   private initContext() {
     if (!this.ctx) {
@@ -16,24 +23,56 @@ class AudioService {
   }
 
   /**
-   * @param text The message to announce
-   * @param volume Multiplier from 0.1 to 1.0
+   * Primary alternative: Browser's native SpeechSynthesis API
+   * Fulfils the "use any other api" request by using the local engine.
    */
+  private speakNative(text: string, volume: number) {
+    if (!('speechSynthesis' in window)) {
+      this._isSpeaking = false;
+      return;
+    }
+    
+    // Clear any pending speech to avoid overlapping
+    window.speechSynthesis.cancel();
+    
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.volume = Math.min(volume * 1.5, 1.0); // Native is sometimes quieter
+    utterance.rate = 1.05;
+    utterance.pitch = 0.75; // ATC style deeper voice
+    
+    // Try to find a professional sounding voice
+    const voices = window.speechSynthesis.getVoices();
+    const preferredVoice = voices.find(v => (v.name.includes('Google') || v.name.includes('Premium')) && v.lang.startsWith('en')) || voices[0];
+    if (preferredVoice) utterance.voice = preferredVoice;
+
+    utterance.onstart = () => { this._isSpeaking = true; };
+    utterance.onend = () => { this._isSpeaking = false; };
+    utterance.onerror = () => { this._isSpeaking = false; };
+    
+    window.speechSynthesis.speak(utterance);
+  }
+
   async announce(text: string, volume: number = 1.0) {
-    if (this.isSpeaking) return;
-    this.isSpeaking = true;
+    if (this._isSpeaking) return;
+    
+    // Auto-fallback if throttled or user explicitly chose local system
+    if (this._isThrottled || this._engine === AudioEngine.SYSTEM_FAILSAFE) {
+      this.speakNative(text, volume);
+      return;
+    }
+
+    this._isSpeaking = true;
 
     try {
       const context = this.initContext();
-      
-      // Play a pre-announcement chime scaled by volume
       this.playCautionBeep(volume);
-      await new Promise(r => setTimeout(r, 400));
+
+      await new Promise(r => setTimeout(r, 450));
 
       const ai = new GoogleGenAI({ apiKey: process.env.API_KEY || '' });
       const response = await ai.models.generateContent({
         model: "gemini-2.5-flash-preview-tts",
-        contents: [{ parts: [{ text: `Announce clearly and professionally: ${text}` }] }],
+        contents: [{ parts: [{ text: `ATC Dispatcher Alert: ${text}` }] }],
         config: {
           responseModalities: [Modality.AUDIO],
           speechConfig: {
@@ -57,15 +96,23 @@ class AudioService {
         gainNode.connect(context.destination);
         
         source.onended = () => {
-          this.isSpeaking = false;
+          this._isSpeaking = false;
         };
         source.start();
       } else {
-        this.isSpeaking = false;
+        throw new Error("No audio payload");
       }
-    } catch (error) {
-      console.error("TTS Announcement Error:", error);
-      this.isSpeaking = false;
+    } catch (error: any) {
+      // Gracefully handle 429 Resource Exhausted
+      if (error?.message?.includes('429') || error?.status === 429 || error?.message?.includes('quota')) {
+        this._isThrottled = true;
+        console.warn("ATC Link: 429 Resource Exhausted. Switching to local failsafe api.");
+        // Try to reconnect to AI engine after 5 minutes
+        setTimeout(() => { this._isThrottled = false; }, 300000);
+      }
+      
+      // Immediate switch to the local 'other api' (SpeechSynthesis)
+      this.speakNative(text, volume);
     }
   }
 
@@ -96,13 +143,13 @@ class AudioService {
     const gain = context.createGain();
     osc.type = 'square';
     osc.frequency.setValueAtTime(880, now);
-    osc.frequency.exponentialRampToValueAtTime(440, now + 0.5);
-    gain.gain.setValueAtTime(0.05 * volume, now);
-    gain.gain.exponentialRampToValueAtTime(0.001 * volume, now + 0.5);
+    osc.frequency.exponentialRampToValueAtTime(440, now + 0.3);
+    gain.gain.setValueAtTime(0.04 * volume, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
     osc.connect(gain);
     gain.connect(context.destination);
     osc.start(now);
-    osc.stop(now + 0.5);
+    osc.stop(now + 0.3);
   }
 
   playCautionBeep(volume: number = 1.0) {
@@ -111,19 +158,23 @@ class AudioService {
     const osc = context.createOscillator();
     const gain = context.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(660, now);
-    osc.frequency.setValueAtTime(880, now + 0.1);
-    gain.gain.setValueAtTime(0.03 * volume, now);
-    gain.gain.exponentialRampToValueAtTime(0.001 * volume, now + 0.2);
+    osc.frequency.setValueAtTime(600, now);
+    osc.frequency.setValueAtTime(900, now + 0.1);
+    gain.gain.setValueAtTime(0.02 * volume, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
     osc.connect(gain);
     gain.connect(context.destination);
     osc.start(now);
     osc.stop(now + 0.2);
   }
 
-  get speaking() {
-    return this.isSpeaking;
+  setEngine(engine: AudioEngine) {
+    this._engine = engine;
   }
+
+  get engine() { return this._engine; }
+  get speaking() { return this._isSpeaking; }
+  get isThrottled() { return this._isThrottled; }
 }
 
 export const audioService = new AudioService();
